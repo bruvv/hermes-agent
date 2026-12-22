@@ -71,6 +71,19 @@ def _watchdog_abort(agent, promises: list):
     agent.interrupt("turn stalled", hard_cancel=True, tool_reason="turn liveness watchdog")
 
 
+def _drop_steer_flush(agent):
+    """Simulate a failed incremental write for the drained steer row while letting pre-tool dispatch
+    recording succeed, so only the dispatch boundary (not the persisted-row guard) protects it."""
+    real_flush = agent._flush_messages_to_session_db
+
+    def _flush(messages, *args, **kwargs):
+        if any(TRANSFER in (m.get("content") or "") for m in messages if isinstance(m, dict)):
+            return None
+        return real_flush(messages, *args, **kwargs)
+
+    return patch.object(agent, "_flush_messages_to_session_db", side_effect=_flush)
+
+
 def _run(tmp_path, *, interrupt_during_second_call: bool):
     db = SessionDB(tmp_path / "state.db")
     agent, calls, promises = _agent(db), [], []
@@ -89,12 +102,9 @@ def _run(tmp_path, *, interrupt_during_second_call: bool):
     if not interrupt_during_second_call:
         _DURING_TOOL.append(lambda: _watchdog_abort(agent, promises))
     agent._interruptible_api_call = model_call
-    # Dispatched case: no row is stamped persisted (a failed incremental write), so only the dispatch
-    # boundary, not the persisted-row guard, keeps the correction from being handed back.
-    unpersisted = (patch.object(agent, "_flush_messages_to_session_db"), patch.object(agent, "_persist_session"))
     try:
         if interrupt_during_second_call:
-            with unpersisted[0], unpersisted[1]:
+            with _drop_steer_flush(agent), patch.object(agent, "_persist_session"):
                 result = agent.run_conversation("do the task")
         else:
             result = agent.run_conversation("do the task")
@@ -159,3 +169,128 @@ def test_truncated_reply_counts_only_when_it_answered_the_dispatched_correction(
     assert result["interrupted"] is True and len(calls) == 3, len(calls)
     assert promises == [{"adm-1": expected}]
     assert agent.steer_evidence("adm-1") == (None if expected == "pending" else expected)
+
+
+def test_interrupted_iteration_summary_never_hands_back_dispatched_correction(tmp_path):
+    """Greptile P1: when iteration budget runs out after a post-tool steer drain, the summary request
+    carries ``messages`` directly through ``_interruptible_api_call``; interrupting that summary
+    after dispatch must NOT hand the already-sent correction back for a duplicate run."""
+    db = SessionDB(tmp_path / "state.db")
+    agent, calls, promises = _agent(db), [], []
+    agent.max_iterations = 1
+
+    def model_call(api_kwargs):
+        calls.append([m.get("content") for m in api_kwargs.get("messages", [])])
+        if len(calls) == 1:
+            call = SimpleNamespace(id="c1", type="function", function=SimpleNamespace(name=_PROBE, arguments="{}"))
+            return _mock_response(content=None, finish_reason="tool_calls", tool_calls=[call])
+        _watchdog_abort(agent, promises)
+        raise InterruptedError("interrupted during summary request")
+
+    _DURING_TOOL.append(lambda: agent.steer(TRANSFER, ticket="adm-sum"))
+    agent._interruptible_api_call = model_call
+    try:
+        with _drop_steer_flush(agent), patch.object(agent, "_persist_session"):
+            result = agent.run_conversation("do the task")
+    finally:
+        db.close()
+    assert result["interrupted"] is True and len(calls) == 2
+    assert any(TRANSFER in (text or "") for text in calls[1] if isinstance(text, str))
+    assert agent.steer_evidence("adm-sum") == "needs_confirmation"
+    assert agent.withdraw_steer("adm-sum") is False
+
+
+def test_abort_turn_on_interrupt_restores_undispatched_staged_steer_before_persisting(tmp_path):
+    """Sibling exit ``abort_turn_on_interrupt`` must take back undispatched staged steers before
+    ``_persist_session`` so the row is neither persisted nor lost."""
+    from agent.turn_interrupt_exit import abort_turn_on_interrupt
+    from agent.voice_turn_route import spoken_steer_row
+
+    db = SessionDB(tmp_path / "state.db")
+    agent = _agent(db)
+    persisted: list = []
+    agent._persist_session = lambda msgs, _hist: persisted.extend(list(msgs))
+    try:
+        agent.steer(TRANSFER, ticket="adm-abort")
+        drained = agent._drain_pending_steer()
+        assert drained == TRANSFER
+        messages = [{"role": "user", "content": "do the task"}, spoken_steer_row(agent, drained)]
+        result = abort_turn_on_interrupt(
+            agent, messages, [], 1, abort_message="aborted", interrupt_text="interrupted",
+        )
+    finally:
+        db.close()
+    assert result["interrupted"] is True
+    assert not any(TRANSFER in (m.get("content") or "") for m in persisted)
+    assert agent.steer_evidence("adm-abort") is None
+    assert agent.withdraw_steer("adm-abort") is True
+
+
+def test_non_interrupt_exit_and_redirect_drain_restore_undispatched_corrections(tmp_path):
+    """Non-interrupt turn exits (budget/preflight/normal) and undispatched redirect drains must
+    also take back staged corrections so none stay falsely marked sent."""
+    from agent.conversation_loop import _apply_active_turn_redirect
+    from agent.interrupt_control import take_back_undispatched_steers
+    from agent.turn_finalizer import _restore_unsubmitted_corrections
+    from agent.voice_turn_route import spoken_steer_row
+
+    db = SessionDB(tmp_path / "state.db")
+    agent = _agent(db)
+    try:
+        # Non-interrupt finalizer exit restores staged steer row.
+        agent.steer(TRANSFER, ticket="adm-nonint")
+        drained = agent._drain_pending_steer()
+        messages = [{"role": "user", "content": "start"}, spoken_steer_row(agent, drained)]
+        _restore_unsubmitted_corrections(agent, messages, interrupted=False)
+        assert not any(TRANSFER in (m.get("content") or "") for m in messages)
+        assert agent.steer_evidence("adm-nonint") is None
+        assert agent.withdraw_steer("adm-nonint") is True
+
+        # Redirect drained into messages but interrupted before next model dispatch is also taken back.
+        agent._model_request_active.set()
+        assert agent.redirect("use yaml", ticket="adm-redir-stage") is True
+        redir_text = agent._drain_pending_redirect()
+        assert redir_text == "use yaml"
+        redir_messages = [{"role": "user", "content": "start"}]
+        _apply_active_turn_redirect(agent, redir_messages, redir_text)
+        assert take_back_undispatched_steers(agent, redir_messages) == 1
+        assert not any("use yaml" in (m.get("content") or "") for m in redir_messages)
+        assert agent.steer_evidence("adm-redir-stage") is None
+        assert agent.withdraw_steer("adm-redir-stage") is True
+    finally:
+        db.close()
+
+
+def test_compaction_detaches_staged_steer_and_copied_rows_still_take_back(tmp_path):
+    """Post-tool compaction must not persist an undispatched staged steer, and even a dict copy of
+    a staged row still matches by stage ID when taken back before dispatch."""
+    from agent.context_compressor import _DB_PERSISTED_MARKER
+    from agent.interrupt_control import (
+        detach_undispatched_steer_rows,
+        reattach_undispatched_steer_rows,
+        take_back_undispatched_steers,
+    )
+    from agent.voice_turn_route import spoken_steer_row
+
+    db = SessionDB(tmp_path / "state.db")
+    agent = _agent(db)
+    try:
+        agent.steer(TRANSFER, ticket="adm-compact")
+        drained = agent._drain_pending_steer()
+        row = spoken_steer_row(agent, drained)
+        messages = [{"role": "user", "content": "start"}, row]
+
+        # Simulate rotating compaction: detach staged rows, mark remaining persisted, replace list, reattach.
+        detached = detach_undispatched_steer_rows(agent, messages)
+        assert len(detached) == 1 and len(messages) == 1
+        messages[0][_DB_PERSISTED_MARKER] = True
+        compacted = [{"role": "user", "content": "summary", _DB_PERSISTED_MARKER: True}]
+        reattach_undispatched_steer_rows(compacted, [m.copy() for m in detached])
+
+        # Interrupt before next model request: copied row still matches by stage ID and restores cleanly.
+        assert take_back_undispatched_steers(agent, compacted) == 1
+        assert not any(TRANSFER in (m.get("content") or "") for m in compacted)
+        assert agent.steer_evidence("adm-compact") is None
+        assert agent.withdraw_steer("adm-compact") is True
+    finally:
+        db.close()

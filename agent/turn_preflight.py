@@ -338,9 +338,17 @@ def compress_after_tool_results(
         _post_tool_input = messages
         # Pass overhead-aware _real_tokens, not last_prompt_tokens (0 in the
         # no-usage fallback), so the overflow guard sees the true size.
-        messages, active_system_prompt = agent._compress_context(
-            messages, system_message, approx_tokens=_real_tokens, task_id=effective_task_id, trigger="post_tool",
+        from agent.interrupt_control import (
+            detach_undispatched_steer_rows,
+            reattach_undispatched_steer_rows,
         )
+        _detached_steers = detach_undispatched_steer_rows(agent, messages)
+        try:
+            messages, active_system_prompt = agent._compress_context(
+                messages, system_message, approx_tokens=_real_tokens, task_id=effective_task_id, trigger="post_tool",
+            )
+        finally:
+            reattach_undispatched_steer_rows(messages, _detached_steers)
         if messages is _post_tool_input and compression_skipped_due_to_lock(agent):
             # Lock-skip no-op is a temporary defer, not evidence about compressibility:
             # refund so a lock-loser loop doesn't burn the budget toward exhausted.
@@ -396,9 +404,17 @@ def compress_after_tool_results(
             agent._warn_context_overflow_blocked(
                 _block_reason, _real_tokens, int(getattr(_compressor, "threshold_tokens", 0) or 0)
             )
-        messages = _proactive_tool_result_prune(
-            agent, _compressor, messages, _real_tokens, turn_start=current_turn_user_idx,
-            effective_task_id=effective_task_id)
+        from agent.interrupt_control import (
+            detach_undispatched_steer_rows,
+            reattach_undispatched_steer_rows,
+        )
+        _detached_steers = detach_undispatched_steer_rows(agent, messages)
+        try:
+            messages = _proactive_tool_result_prune(
+                agent, _compressor, messages, _real_tokens, turn_start=current_turn_user_idx,
+                effective_task_id=effective_task_id)
+        finally:
+            reattach_undispatched_steer_rows(messages, _detached_steers)
     return _verdict(False)
 
 
